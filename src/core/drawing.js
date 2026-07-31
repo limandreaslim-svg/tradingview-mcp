@@ -2,6 +2,7 @@
  * Core drawing logic.
  */
 import { evaluate as _evaluate, getChartApi as _getChartApi, safeString, requireFinite } from '../connection.js';
+import { getPriceContext, annotatePrice, offScaleWarning } from './data.js';
 
 function _resolve(deps) {
   return { evaluate: deps?.evaluate || _evaluate, getChartApi: deps?.getChartApi || _getChartApi };
@@ -44,19 +45,51 @@ export async function drawShape({ shape, point, point2, overrides: overridesRaw,
   return { success: true, shape, entity_id: result?.entity_id };
 }
 
-export async function listDrawings() {
+export async function listDrawings({ _deps } = {}) {
+  const { evaluate, getChartApi } = _resolve(_deps);
   const apiPath = await getChartApi();
+  // For horizontal lines, also pull the price off the first point so the level can be
+  // annotated against the live scale — manually-drawn S/R lines drift onto dead scales
+  // (e.g. an old line at ~200 while the instrument trades at ~4200) and should be flagged.
   const shapes = await evaluate(`
     (function() {
       var api = ${apiPath};
       var all = api.getAllShapes();
-      return all.map(function(s) { return { id: s.id, name: s.name }; });
+      return all.map(function(s) {
+        var out = { id: s.id, name: s.name };
+        try {
+          if (String(s.name || '').toLowerCase().indexOf('horizontal') !== -1) {
+            var shape = api.getShapeById(s.id);
+            if (shape && shape.getPoints) {
+              var pts = shape.getPoints();
+              if (pts && pts.length && pts[0] && pts[0].price != null) out.price = Math.round(pts[0].price * 100) / 100;
+            }
+          }
+        } catch(e) {}
+        return out;
+      });
     })()
   `);
-  return { success: true, count: shapes?.length || 0, shapes: shapes || [] };
+
+  const list = shapes || [];
+  const hasPriced = list.some(s => s.price != null);
+  if (!hasPriced) return { success: true, count: list.length, shapes: list };
+
+  const ctx = await getPriceContext(evaluate);
+  const annotated = list.map(s => (s.price != null ? { ...s, ...annotatePrice(s.price, ctx) } : s));
+  const priced = annotated.filter(s => typeof s.in_visible_range === 'boolean');
+  const result = { success: true, count: annotated.length, shapes: annotated };
+  if (priced.length) {
+    result.price_context = ctx;
+    const off = offScaleWarning(priced, ctx);
+    result.off_scale_count = off.off_scale_count;
+    if (off.warning) result.warning = off.warning;
+  }
+  return result;
 }
 
-export async function getProperties({ entity_id }) {
+export async function getProperties({ entity_id, _deps }) {
+  const { evaluate, getChartApi } = _resolve(_deps);
   const apiPath = await getChartApi();
   const result = await evaluate(`
     (function() {
@@ -85,7 +118,8 @@ export async function getProperties({ entity_id }) {
   return { success: true, ...result };
 }
 
-export async function removeOne({ entity_id }) {
+export async function removeOne({ entity_id, _deps }) {
+  const { evaluate, getChartApi } = _resolve(_deps);
   const apiPath = await getChartApi();
   const result = await evaluate(`
     (function() {
@@ -106,8 +140,55 @@ export async function removeOne({ entity_id }) {
   return { success: true, entity_id: result?.entity_id, removed: result?.removed, remaining_shapes: result?.remaining_shapes };
 }
 
-export async function clearAll() {
+// Removing drawings is destructive and cannot be undone, so wiping EVERYTHING
+// (scope 'all') requires an explicit confirm flag. Narrower scopes ('horizontal_lines',
+// 'by_name') let callers prune a subset without risking hand-drawn analysis.
+export async function clearDrawings({ scope = 'all', confirm = false, name_filter, _deps } = {}) {
+  const { evaluate, getChartApi } = _resolve(_deps);
   const apiPath = await getChartApi();
-  await evaluate(`${apiPath}.removeAllShapes()`);
-  return { success: true, action: 'all_shapes_removed' };
+
+  if (scope === 'all') {
+    if (!confirm) {
+      let count;
+      try { count = await evaluate(`${apiPath}.getAllShapes().length`); } catch { count = 'all'; }
+      throw new Error(
+        `Refusing to remove ${count} drawing(s) without confirmation. scope="all" deletes EVERY drawing on ` +
+        `the chart — including hand-drawn analysis — and cannot be undone. Re-call with confirm=true to proceed, ` +
+        `or use scope="horizontal_lines" or scope="by_name" (with name_filter) to remove a subset.`
+      );
+    }
+    await evaluate(`${apiPath}.removeAllShapes()`);
+    return { success: true, scope: 'all', removed: 'all_shapes' };
+  }
+
+  if (scope === 'by_name' && !name_filter) {
+    throw new Error('scope="by_name" requires name_filter (a substring matched against drawing names).');
+  }
+  if (scope !== 'horizontal_lines' && scope !== 'by_name') {
+    throw new Error(`Unknown scope "${scope}". Use "all" (with confirm=true), "horizontal_lines", or "by_name".`);
+  }
+
+  const result = await evaluate(`
+    (function() {
+      var api = ${apiPath};
+      var scope = ${safeString(scope)};
+      var nameFilter = ${safeString(name_filter || '')}.toLowerCase();
+      var all = api.getAllShapes();
+      var removed = [];
+      for (var i = 0; i < all.length; i++) {
+        var s = all[i];
+        var nm = String(s.name || '');
+        var match = false;
+        if (scope === 'horizontal_lines') match = nm.toLowerCase().indexOf('horizontal') !== -1;
+        else if (scope === 'by_name') match = nameFilter && nm.toLowerCase().indexOf(nameFilter) !== -1;
+        if (match) { try { api.removeEntity(s.id); removed.push({ id: s.id, name: nm }); } catch(e) {} }
+      }
+      return { removed: removed, remaining: api.getAllShapes().length };
+    })()
+  `);
+  return {
+    success: true, scope, name_filter: name_filter || null,
+    removed_count: result?.removed?.length || 0, removed: result?.removed || [],
+    remaining_shapes: result?.remaining,
+  };
 }

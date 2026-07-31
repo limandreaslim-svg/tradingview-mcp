@@ -31,7 +31,7 @@ export function registerChartTools(server) {
 
   server.tool('chart_manage_indicator', 'Add or remove an indicator/study on the chart', {
     action: z.enum(['add', 'remove']).describe('Action: add or remove'),
-    indicator: z.string().describe('Full indicator name: "Relative Strength Index", "MACD", "Volume", "Moving Average", "Bollinger Bands", "Moving Average Exponential". Short names like RSI/EMA do NOT work.'),
+    indicator: z.string().describe('Indicator name. Full names always work ("Relative Strength Index", "Bollinger Bands", "Moving Average Exponential"). Common abbreviations are auto-resolved: RSI, EMA, SMA, MA, BB, MACD, VWAP, ATR, ADX, Stoch, CCI, OBV, Volume, Supertrend, Ichimoku, PSAR.'),
     entity_id: z.string().optional().describe('Entity ID to remove (from chart_get_state). Required for remove.'),
     inputs: z.string().optional().describe('JSON string of input overrides for the indicator (e.g., \'{"length": 20}\')'),
   }, async ({ action, indicator, entity_id, inputs }) => {

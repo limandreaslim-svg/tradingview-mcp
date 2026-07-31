@@ -2,6 +2,7 @@
  * Core batch execution logic.
  */
 import { evaluate, evaluateAsync, getClient, getChartApi, getChartCollection, safeString } from '../connection.js';
+import { getStudyValues, getQuote } from './data.js';
 import { waitForChartReady } from '../wait.js';
 import { writeFileSync, mkdirSync } from 'fs';
 import { join, dirname } from 'path';
@@ -71,6 +72,12 @@ export async function batchRun({ symbols, timeframes, action, delay_ms, ohlcv_co
               return { metric_count: Object.keys(metrics).length, metrics: metrics };
             })()
           `);
+        } else if (action === 'study_values') {
+          const sv = await getStudyValues();
+          actionResult = { study_count: sv.study_count, studies: sv.studies };
+        } else if (action === 'quote') {
+          const q = await getQuote({});
+          actionResult = { last: q.last ?? q.close, open: q.open, high: q.high, low: q.low, volume: q.volume };
         } else {
           actionResult = { error: 'Unknown action or API not available: ' + action };
         }

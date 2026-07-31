@@ -3,6 +3,15 @@
  */
 import { evaluate as _evaluate, evaluateAsync as _evaluateAsync, safeString, requireFinite } from '../connection.js';
 import { waitForChartReady as _waitForChartReady } from '../wait.js';
+import { resolveIndicatorName } from './indicators.js';
+
+// Compare two symbols loosely: exact, exchange-qualified suffix, or bare ticker tail.
+function symbolsMatch(a, b) {
+  if (a == null || b == null) return false;
+  const norm = (x) => String(x).toUpperCase();
+  const tail = (x) => norm(x).split(':').pop();
+  return norm(a) === norm(b) || norm(a).endsWith(':' + norm(b)) || norm(b).endsWith(':' + norm(a)) || tail(a) === tail(b);
+}
 
 const CHART_API = 'window.TradingViewApi._activeChartWidgetWV.value()';
 
@@ -38,7 +47,7 @@ export async function getState({ _deps } = {}) {
 }
 
 export async function setSymbol({ symbol, _deps }) {
-  const { evaluateAsync, waitForChartReady } = _resolve(_deps);
+  const { evaluate, evaluateAsync, waitForChartReady } = _resolve(_deps);
   await evaluateAsync(`
     (function() {
       var chart = ${CHART_API};
@@ -49,7 +58,21 @@ export async function setSymbol({ symbol, _deps }) {
     })()
   `);
   const ready = await waitForChartReady(symbol);
-  return { success: true, symbol, chart_ready: ready };
+  // Read back the symbol the chart actually settled on. setSymbol() can silently
+  // revert (e.g. a saved layout snaps back), leaving downstream reads pointed at the
+  // wrong instrument — surface that instead of reporting a success that didn't stick.
+  let actual_symbol = null;
+  try {
+    actual_symbol = await evaluate(`(function(){ try { return String(${CHART_API}.symbol()); } catch(e){ return null; } })()`);
+  } catch {}
+  const applied = actual_symbol == null || symbolsMatch(actual_symbol, symbol);
+  const result = { success: applied, symbol, requested_symbol: symbol, actual_symbol, chart_ready: ready };
+  if (!applied) {
+    result.warning = `Requested "${symbol}" but the chart is showing "${actual_symbol}". The symbol change did not ` +
+      `stick (it may have reverted to a saved layout). Re-issue chart_set_symbol, and do not trust ` +
+      `data_get_ohlcv/data_get_study_values until actual_symbol matches.`;
+  }
+  return result;
 }
 
 export async function setTimeframe({ timeframe, _deps }) {
@@ -61,7 +84,16 @@ export async function setTimeframe({ timeframe, _deps }) {
     })()
   `);
   const ready = await waitForChartReady(null, timeframe);
-  return { success: true, timeframe, chart_ready: ready };
+  let actual_timeframe = null;
+  try {
+    actual_timeframe = await evaluate(`(function(){ try { return String(${CHART_API}.resolution()); } catch(e){ return null; } })()`);
+  } catch {}
+  const applied = actual_timeframe == null || String(actual_timeframe).toUpperCase() === String(timeframe).toUpperCase();
+  const result = { success: applied, timeframe, requested_timeframe: timeframe, actual_timeframe, chart_ready: ready };
+  if (!applied) {
+    result.warning = `Requested timeframe "${timeframe}" but the chart is on "${actual_timeframe}". The change did not stick — re-issue chart_set_timeframe.`;
+  }
+  return result;
 }
 
 export async function setType({ chart_type, _deps }) {
@@ -89,18 +121,27 @@ export async function manageIndicator({ action, indicator, entity_id, inputs: in
   const inputs = inputsRaw ? (typeof inputsRaw === 'string' ? JSON.parse(inputsRaw) : inputsRaw) : undefined;
 
   if (action === 'add') {
+    // Accept common abbreviations (RSI, EMA, BB…) and resolve to the full study name
+    // createStudy() requires — otherwise short names silently add nothing.
+    const resolved = resolveIndicatorName(indicator);
     const inputArr = inputs ? Object.entries(inputs).map(([k, v]) => ({ id: k, value: v })) : [];
     const before = await evaluate(`${CHART_API}.getAllStudies().map(function(s) { return s.id; })`);
     await evaluate(`
       (function() {
         var chart = ${CHART_API};
-        chart.createStudy(${safeString(indicator)}, false, false, ${JSON.stringify(inputArr)});
+        chart.createStudy(${safeString(resolved)}, false, false, ${JSON.stringify(inputArr)});
       })()
     `);
     await new Promise(r => setTimeout(r, 1500));
     const after = await evaluate(`${CHART_API}.getAllStudies().map(function(s) { return s.id; })`);
     const newIds = (after || []).filter(id => !(before || []).includes(id));
-    return { success: newIds.length > 0, action: 'add', indicator, entity_id: newIds[0] || null, new_study_count: newIds.length };
+    const result = { success: newIds.length > 0, action: 'add', indicator: resolved, entity_id: newIds[0] || null, new_study_count: newIds.length };
+    if (resolved !== indicator) result.resolved_from = indicator;
+    if (newIds.length === 0) {
+      result.hint = `No study was added. createStudy() needs the exact full name (e.g. "Relative Strength Index", ` +
+        `"Moving Average Exponential"). "${resolved}" may be unrecognized or a misspelling.`;
+    }
+    return result;
   } else if (action === 'remove') {
     if (!entity_id) throw new Error('entity_id required for remove action. Use chart_get_state to find study IDs.');
     await evaluate(`

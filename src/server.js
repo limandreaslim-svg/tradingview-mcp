@@ -14,6 +14,9 @@ import { registerWatchlistTools } from './tools/watchlist.js';
 import { registerUiTools } from './tools/ui.js';
 import { registerPaneTools } from './tools/pane.js';
 import { registerTabTools } from './tools/tab.js';
+import { registerSnapshotTools } from './tools/snapshot.js';
+import { registerCalendarTools } from './tools/calendar.js';
+import { registerNewsTools } from './tools/news.js';
 
 const server = new McpServer(
   {
@@ -22,18 +25,19 @@ const server = new McpServer(
     description: 'AI-assisted TradingView chart analysis and Pine Script development via Chrome DevTools Protocol',
   },
   {
-    instructions: `TradingView MCP — 78 tools for reading and controlling a live TradingView Desktop chart.
+    instructions: `TradingView MCP — 81 tools for reading and controlling a live TradingView Desktop chart.
 
 TOOL SELECTION GUIDE — use this to pick the right tool:
 
 Reading your chart:
+- chart_snapshot → ONE-CALL overview: symbol, timeframe, indicators, live quote, study values, and Pine levels/labels. Prefer this over chaining the individual reads below.
 - chart_get_state → get symbol, timeframe, all indicator names + entity IDs (call first)
 - data_get_study_values → get current numeric values from ALL visible indicators (RSI, MACD, BB, EMA, etc.)
 - quote_get → get real-time price snapshot (last, OHLC, volume)
 - data_get_ohlcv → get price bars. ALWAYS pass summary=true unless you need individual bars
 
 Reading custom Pine indicator output (line.new/label.new/table.new/box.new drawings):
-- data_get_pine_lines → horizontal price levels from custom indicators (deduplicated, sorted)
+- data_get_pine_lines → horizontal price levels from custom indicators (deduplicated, sorted; each annotated with distance_pct + in_visible_range, with an off-scale warning for stale levels)
 - data_get_pine_labels → text annotations with prices ("PDH 24550", "Bias Long", etc.)
 - data_get_pine_tables → table data as formatted rows (session stats, analytics dashboards)
 - data_get_pine_boxes → price zones as {high, low} pairs
@@ -56,6 +60,8 @@ Replay: replay_start → replay_step → replay_trade → replay_status → repl
 Batch: batch_run → run action across multiple symbols/timeframes
 Drawing: draw_shape → horizontal_line, trend_line, rectangle, text
 Alerts: alert_create, alert_list, alert_delete
+Economic calendar: data_get_economic_calendar → news/data releases with importance + forecast; scope by countries or a symbol (GBPJPY→GB,JP; XAUUSD→US); times in UTC + tz (default JST)
+News headlines: data_get_news → structured headlines (title, source, time, url) scoped by symbol, symbols[], a drivers bundle (gold=XAUUSD+DXY+US10Y), and/or a category (economic/index/forex); multi-scope merged+deduped, tagged with matched_scopes; UTC + tz (default JST)
 Launch: tv_launch → auto-detect and start TradingView with CDP on any platform
 Panes: pane_list, pane_set_layout (s, 2h, 2v, 4, 6, 8), pane_focus, pane_set_symbol
 Tabs: tab_list, tab_new, tab_close, tab_switch
@@ -84,6 +90,9 @@ registerWatchlistTools(server);
 registerUiTools(server);
 registerPaneTools(server);
 registerTabTools(server);
+registerSnapshotTools(server);
+registerCalendarTools(server);
+registerNewsTools(server);
 
 // Startup notice (stderr so it doesn't interfere with MCP stdio protocol)
 process.stderr.write('⚠  tradingview-mcp  |  Unofficial tool. Not affiliated with TradingView Inc. or Anthropic.\n');
