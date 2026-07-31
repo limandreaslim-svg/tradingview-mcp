@@ -5,6 +5,49 @@ import { evaluate, safeString } from '../connection.js';
 
 const CHART_API = 'window.TradingViewApi._activeChartWidgetWV.value()';
 
+// TradingView's createStudy() needs the indicator's FULL name; common short names/
+// abbreviations silently add nothing. This maps the abbreviations people actually type
+// to the canonical study names so callers don't have to memorize them.
+const INDICATOR_ALIASES = {
+  'rsi': 'Relative Strength Index',
+  'ema': 'Moving Average Exponential',
+  'sma': 'Moving Average',
+  'ma': 'Moving Average',
+  'wma': 'Moving Average Weighted',
+  'vwma': 'Moving Average Volume Weighted',
+  'bb': 'Bollinger Bands',
+  'bollinger': 'Bollinger Bands',
+  'bollinger bands': 'Bollinger Bands',
+  'macd': 'MACD',
+  'vwap': 'VWAP',
+  'atr': 'Average True Range',
+  'adx': 'Average Directional Index',
+  'stoch': 'Stochastic',
+  'stochastic': 'Stochastic',
+  'stoch rsi': 'Stochastic RSI',
+  'stochrsi': 'Stochastic RSI',
+  'cci': 'Commodity Channel Index',
+  'obv': 'On Balance Volume',
+  'mfi': 'Money Flow Index',
+  'roc': 'Rate Of Change',
+  'vol': 'Volume',
+  'volume': 'Volume',
+  'supertrend': 'Supertrend',
+  'ichimoku': 'Ichimoku Cloud',
+  'psar': 'Parabolic SAR',
+  'parabolic sar': 'Parabolic SAR',
+  'pivot': 'Pivot Points Standard',
+  'pivots': 'Pivot Points Standard',
+};
+
+// Resolve an indicator name/abbreviation to its canonical TradingView study name.
+// Exact (case-insensitive) alias match only — anything unrecognized is returned
+// unchanged so full names and custom indicators pass straight through.
+export function resolveIndicatorName(name) {
+  if (!name) return name;
+  return INDICATOR_ALIASES[String(name).trim().toLowerCase()] || name;
+}
+
 export async function setInputs({ entity_id, inputs: inputsRaw }) {
   const inputs = inputsRaw ? (typeof inputsRaw === 'string' ? JSON.parse(inputsRaw) : inputsRaw) : undefined;
   if (!entity_id) throw new Error('entity_id is required. Use chart_get_state to find study IDs.');

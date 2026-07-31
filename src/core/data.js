@@ -89,9 +89,9 @@ function buildHiddenMatchJS(filter) {
   `;
 }
 
-async function withHiddenWarning(result, filter) {
+async function withHiddenWarning(result, filter, ev = evaluate) {
   if (result.study_count > 0) return result;
-  const hidden = await evaluate(buildHiddenMatchJS(filter));
+  const hidden = await ev(buildHiddenMatchJS(filter));
   if (hidden && hidden.length) {
     result.hidden_studies = hidden;
     result.warning = `Matched ${hidden.length} indicator(s) but they are HIDDEN (visibility toggled off): `
@@ -99,6 +99,77 @@ async function withHiddenWarning(result, filter) {
       + `(indicator_toggle_visibility) and retry.`;
   }
   return result;
+}
+
+// Current price + the visible price band, read in one round-trip. Used to annotate
+// Pine-drawn levels/zones so callers can tell at a glance which ones are actually
+// relevant to where price is now versus stale levels sitting on a dead scale (e.g. an
+// old hand-drawn line at ~200 while the instrument trades at ~4263). Degrades
+// gracefully: any field that can't be read comes back null and annotation is skipped.
+export async function getPriceContext(ev = evaluate) {
+  try {
+    return await ev(`
+      (function() {
+        try {
+          var api = window.TradingViewApi._activeChartWidgetWV.value();
+          var bars = api._chartWidget.model().mainSeries().bars();
+          var last = bars.valueAt(bars.lastIndex());
+          var current = last ? last[4] : null;
+          var hi = null, lo = null, vr = null;
+          try { vr = api.getVisibleRange(); } catch(e) {}
+          var start = bars.firstIndex(), end = bars.lastIndex();
+          for (var i = start; i <= end; i++) {
+            var v = bars.valueAt(i);
+            if (!v) continue;
+            if (vr && vr.from != null && vr.to != null && (v[0] < vr.from || v[0] > vr.to)) continue;
+            if (hi === null || v[2] > hi) hi = v[2];
+            if (lo === null || v[3] < lo) lo = v[3];
+          }
+          // Fallback to full series if the visible-range filter matched nothing.
+          if (hi === null || lo === null) {
+            for (var j = start; j <= end; j++) {
+              var w = bars.valueAt(j);
+              if (!w) continue;
+              if (hi === null || w[2] > hi) hi = w[2];
+              if (lo === null || w[3] < lo) lo = w[3];
+            }
+          }
+          return { current_price: current, visible_high: hi, visible_low: lo };
+        } catch(e) { return { current_price: null, visible_high: null, visible_low: null }; }
+      })()
+    `);
+  } catch {
+    return { current_price: null, visible_high: null, visible_low: null };
+  }
+}
+
+// Annotate a single price with its distance from spot and whether it falls within the
+// visible price band (padded by half the band height so levels just off-screen still
+// count as "on scale"). Returns only the fields it can compute.
+export function annotatePrice(price, ctx) {
+  const out = {};
+  if (ctx && ctx.current_price != null && ctx.current_price !== 0) {
+    out.distance_pct = Math.round(((price - ctx.current_price) / ctx.current_price) * 10000) / 100;
+  }
+  if (ctx && ctx.visible_high != null && ctx.visible_low != null) {
+    const pad = (ctx.visible_high - ctx.visible_low) * 0.5;
+    out.in_visible_range = price >= (ctx.visible_low - pad) && price <= (ctx.visible_high + pad);
+  }
+  return out;
+}
+
+// Build a study-level warning when some/all of its levels sit off the visible scale.
+// Only fires when we actually have visible-range data (in_visible_range is a boolean).
+export function offScaleWarning(annotated, ctx) {
+  const scoped = annotated.filter(l => typeof l.in_visible_range === 'boolean');
+  if (scoped.length === 0) return { off_scale_count: 0 };
+  const off = scoped.filter(l => l.in_visible_range === false);
+  if (off.length === 0) return { off_scale_count: 0 };
+  const priceNote = ctx?.current_price != null ? ` (price is ~${ctx.current_price})` : '';
+  const warning = off.length === scoped.length
+    ? `All ${scoped.length} level(s) are off the visible price scale${priceNote} — likely stale/unusable at the current price.`
+    : `${off.length} of ${scoped.length} level(s) are off the visible price scale${priceNote}.`;
+  return { off_scale_count: off.length, warning };
 }
 
 export async function getOhlcv({ count, summary } = {}) {
@@ -284,12 +355,14 @@ export async function getEquity() {
   return { success: true, data_points: equity?.data?.length || 0, source: equity?.source, data: equity?.data || [], equity_summary: equity?.equity_summary, note: equity?.note, error: equity?.error };
 }
 
-export async function getQuote({ symbol } = {}) {
+export async function getQuote({ symbol, _deps } = {}) {
+  const ev = _deps?.evaluate || evaluate;
+  const evAsync = _deps?.evaluateAsync || evaluateAsync;
   // The chart holds bars for ONE symbol only. If the caller asks for a DIFFERENT
   // symbol, reading chart bars would silently return the wrong instrument — so we
   // detect that case and fetch a real snapshot from TradingView's quote endpoint
   // instead (same-origin from the chart page; does not disturb the active chart).
-  const activeSym = await evaluate(
+  const activeSym = await ev(
     `(function(){ try { return String(${CHART_API}.symbol()); } catch(e){ return ''; } })()`
   );
   const reqSym = symbol ? String(symbol) : '';
@@ -301,7 +374,7 @@ export async function getQuote({ symbol } = {}) {
     || tail(activeSym) === tail(reqSym);
 
   if (reqSym && !sameSymbol) {
-    const snap = await evaluateAsync(`
+    const snap = await evAsync(`
       (async function(){
         try {
           var url = 'https://scanner.tradingview.com/symbol?symbol=' + encodeURIComponent(${safeString(reqSym)})
@@ -329,7 +402,7 @@ export async function getQuote({ symbol } = {}) {
     };
   }
 
-  const data = await evaluate(`
+  const data = await ev(`
     (function() {
       var api = ${CHART_API};
       var sym = ${safeString(symbol || '')};
@@ -407,8 +480,9 @@ export async function getDepth() {
   return { success: true, bid_levels: data.bids?.length || 0, ask_levels: data.asks?.length || 0, spread: data.spread, bids: data.bids || [], asks: data.asks || [], raw_values: data.raw_values, note: data.note };
 }
 
-export async function getStudyValues() {
-  const data = await evaluate(`
+export async function getStudyValues({ _deps } = {}) {
+  const ev = _deps?.evaluate || evaluate;
+  const data = await ev(`
     (function() {
       var chart = window.TradingViewApi._activeChartWidgetWV.value()._chartWidget;
       var model = chart.model();
@@ -443,11 +517,13 @@ export async function getStudyValues() {
   return { success: true, study_count: data?.length || 0, studies: data || [] };
 }
 
-export async function getPineLines({ study_filter, verbose } = {}) {
+export async function getPineLines({ study_filter, verbose, _deps } = {}) {
+  const ev = _deps?.evaluate || evaluate;
   const filter = study_filter || '';
-  const raw = await evaluate(buildGraphicsJS('dwglines', 'lines', filter));
-  if (!raw || raw.length === 0) return withHiddenWarning({ success: true, study_count: 0, studies: [] }, filter);
+  const raw = await ev(buildGraphicsJS('dwglines', 'lines', filter));
+  if (!raw || raw.length === 0) return withHiddenWarning({ success: true, study_count: 0, studies: [] }, filter, ev);
 
+  const ctx = await getPriceContext(ev);
   const studies = raw.map(s => {
     const hLevels = [];
     const seen = {};
@@ -460,37 +536,42 @@ export async function getPineLines({ study_filter, verbose } = {}) {
       if (y1 != null && v.y1 === v.y2 && !seen[y1]) { hLevels.push(y1); seen[y1] = true; }
     }
     hLevels.sort((a, b) => b - a);
-    const result = { name: s.name, total_lines: s.count, horizontal_levels: hLevels };
+    const levels = hLevels.map(price => ({ price, ...annotatePrice(price, ctx) }));
+    const result = { name: s.name, total_lines: s.count, horizontal_levels: hLevels, levels, ...offScaleWarning(levels, ctx) };
     if (verbose) result.all_lines = allLines;
     return result;
   });
-  return { success: true, study_count: studies.length, studies };
+  return { success: true, study_count: studies.length, price_context: ctx, studies };
 }
 
-export async function getPineLabels({ study_filter, max_labels, verbose } = {}) {
+export async function getPineLabels({ study_filter, max_labels, verbose, _deps } = {}) {
+  const ev = _deps?.evaluate || evaluate;
   const filter = study_filter || '';
-  const raw = await evaluate(buildGraphicsJS('dwglabels', 'labels', filter));
-  if (!raw || raw.length === 0) return withHiddenWarning({ success: true, study_count: 0, studies: [] }, filter);
+  const raw = await ev(buildGraphicsJS('dwglabels', 'labels', filter));
+  if (!raw || raw.length === 0) return withHiddenWarning({ success: true, study_count: 0, studies: [] }, filter, ev);
 
+  const ctx = await getPriceContext(ev);
   const limit = max_labels || 50;
   const studies = raw.map(s => {
     let labels = s.items.map(item => {
       const v = item.raw;
       const text = v.t || '';
       const price = v.y != null ? Math.round(v.y * 100) / 100 : null;
-      if (verbose) return { id: item.id, text, price, x: v.x, yloc: v.yl, size: v.sz, textColor: v.tci, color: v.ci };
-      return { text, price };
+      const dist = price != null ? annotatePrice(price, ctx) : {};
+      if (verbose) return { id: item.id, text, price, ...dist, x: v.x, yloc: v.yl, size: v.sz, textColor: v.tci, color: v.ci };
+      return { text, price, ...dist };
     }).filter(l => l.text || l.price != null);
     if (labels.length > limit) labels = labels.slice(-limit);
     return { name: s.name, total_labels: s.count, showing: labels.length, labels };
   });
-  return { success: true, study_count: studies.length, studies };
+  return { success: true, study_count: studies.length, price_context: ctx, studies };
 }
 
-export async function getPineTables({ study_filter } = {}) {
+export async function getPineTables({ study_filter, _deps } = {}) {
+  const ev = _deps?.evaluate || evaluate;
   const filter = study_filter || '';
-  const raw = await evaluate(buildGraphicsJS('dwgtablecells', 'tableCells', filter));
-  if (!raw || raw.length === 0) return withHiddenWarning({ success: true, study_count: 0, studies: [] }, filter);
+  const raw = await ev(buildGraphicsJS('dwgtablecells', 'tableCells', filter));
+  if (!raw || raw.length === 0) return withHiddenWarning({ success: true, study_count: 0, studies: [] }, filter, ev);
 
   const studies = raw.map(s => {
     const tables = {};
@@ -515,11 +596,13 @@ export async function getPineTables({ study_filter } = {}) {
   return { success: true, study_count: studies.length, studies };
 }
 
-export async function getPineBoxes({ study_filter, verbose } = {}) {
+export async function getPineBoxes({ study_filter, verbose, _deps } = {}) {
+  const ev = _deps?.evaluate || evaluate;
   const filter = study_filter || '';
-  const raw = await evaluate(buildGraphicsJS('dwgboxes', 'boxes', filter));
-  if (!raw || raw.length === 0) return withHiddenWarning({ success: true, study_count: 0, studies: [] }, filter);
+  const raw = await ev(buildGraphicsJS('dwgboxes', 'boxes', filter));
+  if (!raw || raw.length === 0) return withHiddenWarning({ success: true, study_count: 0, studies: [] }, filter, ev);
 
+  const ctx = await getPriceContext(ev);
   const studies = raw.map(s => {
     const zones = [];
     const seen = {};
@@ -532,9 +615,13 @@ export async function getPineBoxes({ study_filter, verbose } = {}) {
       if (high != null && low != null) { const key = high + ':' + low; if (!seen[key]) { zones.push({ high, low }); seen[key] = true; } }
     }
     zones.sort((a, b) => b.high - a.high);
-    const result = { name: s.name, total_boxes: s.count, zones };
+    // Annotate each zone by its midpoint so callers can spot zones off the live scale.
+    const annotatedZones = zones.map(z => ({ ...z, ...annotatePrice(Math.round(((z.high + z.low) / 2) * 100) / 100, ctx) }));
+    const off = offScaleWarning(annotatedZones, ctx);
+    const result = { name: s.name, total_boxes: s.count, zones: annotatedZones, off_scale_count: off.off_scale_count };
+    if (off.warning) result.warning = off.warning;
     if (verbose) result.all_boxes = allBoxes;
     return result;
   });
-  return { success: true, study_count: studies.length, studies };
+  return { success: true, study_count: studies.length, price_context: ctx, studies };
 }
