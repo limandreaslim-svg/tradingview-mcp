@@ -18,7 +18,7 @@ import { getSnapshot } from '../src/core/snapshot.js';
 import {
   getEconomicCalendar, countriesForSymbol, resolveCountries, resolveWindow, shapeEvents,
 } from '../src/core/calendar.js';
-import { getNews, resolveNewsSymbol, buildNewsUrl, shapeNews } from '../src/core/news.js';
+import { getNews, resolveNewsSymbol, buildNewsUrl, shapeNews, mergeScopes, DRIVER_BUNDLES } from '../src/core/news.js';
 
 // ── Pine level annotation ─────────────────────────────────────────────────
 
@@ -427,5 +427,81 @@ describe('getNews — end to end (mocked fetch)', () => {
       () => getNews({ symbol: 'XAUUSD', _deps: { evaluateAsync: async () => ({ __http: 500 }) } }),
       /Could not retrieve news .*HTTP 500/,
     );
+  });
+});
+
+// ── News multi-scope union (symbols / drivers / category) ─────────────────
+
+describe('mergeScopes — dedupe + provenance + recency', () => {
+  it('dedupes by url, records matched_scopes, sorts newest-first', () => {
+    const perScope = [
+      { key: 'A', items: [{ title: 'Old A', published: 100, storyPath: '/a/' }, { title: 'Shared', published: 150, storyPath: '/s/' }] },
+      { key: 'B', items: [{ title: 'New B', published: 300, storyPath: '/b/' }, { title: 'Shared', published: 150, storyPath: '/s/' }] },
+    ];
+    const merged = mergeScopes(perScope, { max: 10 });
+    assert.equal(merged.length, 3); // Old A, New B, Shared (deduped)
+    assert.equal(merged[0].title, 'New B'); // 300 newest
+    const shared = merged.find(m => m.title === 'Shared');
+    assert.deepEqual(shared.matched_scopes, ['A', 'B']);
+  });
+});
+
+describe('getNews — drivers bundle fan-out (mocked)', () => {
+  // Disjoint feeds keyed by symbol, mirroring the real 100%-disjoint XAU/DXY/US10Y result.
+  const feeds = {
+    'CAPITALCOM:XAUUSD': [{ title: 'Gold up', published: 100, storyPath: '/g/', source: 'Reuters' }],
+    'TVC:DXY': [{ title: 'Dollar down', published: 200, storyPath: '/d/', source: 'Reuters' }],
+    'TVC:US10Y': [{ title: 'Yields hit 19-year high', published: 300, storyPath: '/y/', source: 'Reuters' }],
+  };
+  const evaluateAsync = async (expr) => {
+    for (const sym of Object.keys(feeds)) if (expr.includes(`symbol=${sym}`)) return { items: feeds[sym] };
+    return { items: [] };
+  };
+
+  it('expands "gold" to XAUUSD + DXY + US10Y and unions the feeds', async () => {
+    const res = await getNews({ drivers: 'gold', _deps: { evaluateAsync } });
+    assert.deepEqual(res.scopes, ['CAPITALCOM:XAUUSD', 'TVC:DXY', 'TVC:US10Y']);
+    assert.equal(res.drivers, 'gold');
+    assert.equal(res.count, 3);
+    assert.equal(res.items[0].title, 'Yields hit 19-year high'); // newest (300)
+    assert.deepEqual(res.items.map(i => i.matched_scopes).flat().sort(),
+      ['CAPITALCOM:XAUUSD', 'TVC:DXY', 'TVC:US10Y']);
+  });
+
+  it('rejects an unknown drivers bundle', async () => {
+    await assert.rejects(() => getNews({ drivers: 'oil', _deps: { evaluateAsync } }), /Unknown drivers bundle/);
+  });
+
+  it('keeps going when one scope errors (partial failure)', async () => {
+    const flaky = async (expr) => expr.includes('TVC:DXY') ? { __http: 502 } : { items: [{ title: 'ok', published: 1, storyPath: '/o/' }] };
+    const res = await getNews({ symbols: ['XAUUSD', 'TVC:DXY'], _deps: { evaluateAsync: flaky } });
+    assert.ok(res.success);
+    assert.equal(res.scope_errors.length, 1);
+    assert.equal(res.scope_errors[0].scope, 'TVC:DXY');
+    assert.ok(res.count >= 1);
+  });
+});
+
+describe('getNews — category + backward compatibility', () => {
+  it('adds a category scope alongside a symbol', async () => {
+    const urls = [];
+    const evaluateAsync = async (expr) => { const m = expr.match(/fetch\("([^"]+)"/); if (m) urls.push(m[1]); return { items: [] }; };
+    const res = await getNews({ symbol: 'XAUUSD', category: 'economic', _deps: { evaluateAsync } });
+    assert.deepEqual(res.scopes, ['CAPITALCOM:XAUUSD', 'category:economic']);
+    assert.ok(urls.some(u => /category=economic/.test(u)));
+  });
+
+  it('single-symbol output is unchanged (scope/symbol/resolved_symbol, no matched_scopes)', async () => {
+    const evaluateAsync = async () => ({ items: [{ title: 'G', published: 1, storyPath: '/g/' }] });
+    const res = await getNews({ symbol: 'XAUUSD', _deps: { evaluateAsync } });
+    assert.equal(res.scope, 'CAPITALCOM:XAUUSD');
+    assert.equal(res.symbol, 'XAUUSD');
+    assert.equal(res.resolved_symbol, 'CAPITALCOM:XAUUSD');
+    assert.equal(res.scopes, undefined);
+    assert.equal(res.items[0].matched_scopes, undefined);
+  });
+
+  it('exposes the driver bundles', () => {
+    assert.deepEqual(DRIVER_BUNDLES.gold, ['CAPITALCOM:XAUUSD', 'TVC:DXY', 'TVC:US10Y']);
   });
 });

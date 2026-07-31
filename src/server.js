@@ -61,7 +61,7 @@ Batch: batch_run → run action across multiple symbols/timeframes
 Drawing: draw_shape → horizontal_line, trend_line, rectangle, text
 Alerts: alert_create, alert_list, alert_delete
 Economic calendar: data_get_economic_calendar → news/data releases with importance + forecast; scope by countries or a symbol (GBPJPY→GB,JP; XAUUSD→US); times in UTC + tz (default JST)
-News headlines: data_get_news → structured headlines (title, source, time, url) scoped by symbol or top market news; times in UTC + tz (default JST); lang default en
+News headlines: data_get_news → structured headlines (title, source, time, url) scoped by symbol, symbols[], a drivers bundle (gold=XAUUSD+DXY+US10Y), and/or a category (economic/index/forex); multi-scope merged+deduped, tagged with matched_scopes; UTC + tz (default JST)
 Launch: tv_launch → auto-detect and start TradingView with CDP on any platform
 Panes: pane_list, pane_set_layout (s, 2h, 2v, 4, 6, 8), pane_focus, pane_set_symbol
 Tabs: tab_list, tab_new, tab_close, tab_switch
